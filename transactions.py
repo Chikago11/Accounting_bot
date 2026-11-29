@@ -9,6 +9,8 @@ import google_api
 def execute_operation(operation):
     if not operation.is_write:
         raise ValueError("Only financial writes belong in the transaction service")
+    if operation.currency != "THB":
+        raise ValueError("Only THB amounts can be written to Google Sheets")
     if operation.action.startswith("expense_"):
         amount = operation.amount if operation.action == "expense_add" else -operation.amount
         google_api.add_expense_matrix(

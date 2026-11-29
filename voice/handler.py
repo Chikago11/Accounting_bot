@@ -7,7 +7,8 @@ import time
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from catalog import ACTION_LABELS, CATEGORY_LABELS, WRITE_ACTIONS, READ_ACTIONS
 
-from .models import parse_result, validate_operations
+from .exchange import CurrencyConverter
+from .models import Conversion, ValidationError, money_amount, parse_result, validate_operations
 from .service import VoiceService
 
 log = logging.getLogger(__name__)
@@ -24,6 +25,7 @@ class VoiceController:
         allowed_users,
         menu_factory,
         command_handler=None,
+        converter=None,
     ):
         self.settings, self.store = settings, store
         self.stt, self.parser = stt, parser
@@ -32,6 +34,7 @@ class VoiceController:
         self.busy = asyncio.Lock()
         self.worker_lock = None
         self.command_handler = command_handler
+        self.converter = converter if converter is not None else CurrencyConverter(settings)
 
     @staticmethod
     def dialog_state(context):
@@ -123,6 +126,8 @@ class VoiceController:
                         reply_markup=self.menu_factory(),
                     )
                     return
+                stage = "conversion"
+                operations = await self.converter.convert(operations)
                 if self.dialog_state(context) != dialog:
                     self.store.finish(key, "cancelled")
                     await message.reply_text(
@@ -188,6 +193,7 @@ class VoiceController:
                     "download": "Не удалось скачать голосовое. Попробуйте отправить его ещё раз.",
                     "stt": "Не удалось распознать речь. Попробуйте короткое голосовое с чёткой суммой.",
                     "parse": "Не удалось однозначно разобрать команду. Повторите её или используйте кнопки меню.",
+                    "conversion": "Не удалось перевести суммы в баты: курс недоступен или сумма после пересчёта выходит за лимит. Ничего не записано. Повторите позже или назовите сумму в батах.",
                     "command": "Не удалось получить данные или открыть меню. Попробуйте ещё раз или используйте кнопки.",
                 }
                 await message.reply_text(errors[stage], reply_markup=self.menu_factory())
@@ -223,6 +229,17 @@ class VoiceController:
             lines.append(
                 f"{position + 1}. {label}: {ACTION_LABELS[item['action']]} {category} — {item['amount']} {item['currency']}"
             )
+            if "conversion" in item:
+                try:
+                    conversion = Conversion.from_dict(
+                        item["conversion"],
+                        money_amount(item["amount"], stored=True),
+                        item["occurred_at"],
+                    )
+                except ValidationError:
+                    lines.append("   Сохранённый расчёт конвертации не прошёл проверку.")
+                else:
+                    lines.append(f"   Исходно: {conversion.describe()}")
         if status == "failed":
             if "rejected" in attempts.values():
                 lines.append(

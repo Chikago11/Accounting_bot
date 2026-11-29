@@ -73,7 +73,7 @@ class VoiceSettings:
         )
         ZoneInfo(value.timezone)
         if value.currency != "THB":
-            raise ValueError("This project's budget currency is THB; conversion is not supported")
+            raise ValueError("This project's accounting currency must remain THB")
         if not (
             1 <= value.max_duration <= 120
             and 1 <= value.max_bytes <= 10_000_000

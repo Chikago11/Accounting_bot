@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, Mock
 from zoneinfo import ZoneInfo
 
 from voice.handler import VoiceController
+from voice.exchange import CurrencyConverter, ExchangeRate, ExchangeRateError
 from voice.models import ValidationError, parse_result, validate_operations
 from voice.providers import HermesBridge, ProviderError
 from voice.service import VoiceService
@@ -78,7 +79,7 @@ class ValidationTests(unittest.TestCase):
             item(action=[]),
             item(category_id="invented"),
             item(category_id=[]),
-            item(currency="RUB"),
+            item(currency="SGD"),
             item(action="max_add"),
             item(occurred_at="tomorrow"),
             item(occurred_at="2026-11-26"),
@@ -367,3 +368,81 @@ class FlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("заправка", context["synonyms"]["fuel"])
         self.assertEqual(context["categories"]["fuel"], "Бензин")
         self.assertNotIn("TELEGRAM_TOKEN", json.dumps(context))
+        self.assertEqual(set(context["supported_currencies"]), {"THB", "EUR", "RUB", "USD", "MYR"})
+
+    async def test_foreign_voice_preview_restart_confirmation_keeps_frozen_amount(self):
+        today = datetime.now(ZoneInfo(self.settings.timezone)).date().isoformat()
+        rates = NS(get=AsyncMock(return_value=ExchangeRate(Decimal("33.989"), today)))
+        self.controller.converter = CurrencyConverter(self.settings, rates)
+        self.stt.transcribe.return_value = "Магазин десять долларов"
+        self.parser.parse.return_value = response([item(amount=10, currency="USD")])
+        await self.controller.receive(self.update, self.context)
+        self.execute.assert_not_called()
+        key = self.key()
+        batch = self.store.get(key, 42, 10)
+        self.assertEqual(batch["status"], "pending")
+        saved = json.loads(batch["operations"])[0]
+        self.assertEqual((saved["amount"], saved["currency"]), ("339.89", "THB"))
+        self.assertEqual(saved["conversion"]["original_currency"], "USD")
+        preview = self.message.reply_text.call_args.args[0]
+        self.assertIn("339.89 THB", preview)
+        self.assertIn("10.00 USD", preview)
+        self.assertIn(today, preview)
+        self.assertIn("Frankfurter", preview)
+        restarted = PendingStore(self.store.path)
+        restarted.recover()
+        self.controller.service = VoiceService(restarted, self.settings, self.execute)
+        rates.get.side_effect = AssertionError("Confirmation must not fetch rates")
+        self.update.callback_query = NS(
+            data=f"voice:confirm:{key}", answer=AsyncMock(), edit_message_text=AsyncMock()
+        )
+        await self.controller.callback(self.update, self.context)
+        await self.controller.callback(self.update, self.context)
+        self.execute.assert_called_once()
+        operation = self.execute.call_args.args[0]
+        self.assertEqual((operation.amount, operation.currency), (Decimal("339.89"), "THB"))
+        rates.get.assert_awaited_once()
+        self.assertIn("10.00 USD", self.update.callback_query.edit_message_text.call_args.args[0])
+
+    async def test_failed_conversion_rejects_entire_mixed_batch(self):
+        self.controller.converter = CurrencyConverter(
+            self.settings, NS(get=AsyncMock(side_effect=ExchangeRateError("offline")))
+        )
+        self.parser.parse.return_value = response([item(), item(amount=10, currency="USD")])
+        await self.controller.receive(self.update, self.context)
+        self.assertEqual(self.store.get(self.key(), 42, 10)["status"], "failed")
+        self.assertIn("Ничего не записано", self.message.reply_text.call_args.args[0])
+        self.assertFalse(self.message.reply_text.call_args.kwargs.get("reply_markup"))
+        self.execute.assert_not_called()
+
+    async def test_changed_dialog_while_fetching_rate_cancels_batch(self):
+        async def get(currency, occurred_at):
+            self.context.user_data["menu"] = "max"
+            return ExchangeRate(Decimal("34"), occurred_at)
+
+        self.controller.converter = CurrencyConverter(self.settings, NS(get=get))
+        self.parser.parse.return_value = response([item(amount=10, currency="USD")])
+        await self.controller.receive(self.update, self.context)
+        self.assertEqual(self.store.get(self.key(), 42, 10)["status"], "cancelled")
+        self.execute.assert_not_called()
+
+    async def test_tampered_conversion_fails_before_any_write_and_reports_result(self):
+        today = datetime.now(ZoneInfo(self.settings.timezone)).date().isoformat()
+        rates = NS(get=AsyncMock(return_value=ExchangeRate(Decimal("34"), today)))
+        self.controller.converter = CurrencyConverter(self.settings, rates)
+        self.parser.parse.return_value = response([item(), item(amount=10, currency="USD")])
+        await self.controller.receive(self.update, self.context)
+        key = self.key()
+        items = json.loads(self.store.get(key, 42, 10)["operations"])
+        items[1]["conversion"]["rate"] = "35"
+        with self.store.connect() as db:
+            db.execute("UPDATE batches SET operations=? WHERE id=?", (json.dumps(items), key))
+        self.update.callback_query = NS(
+            data=f"voice:confirm:{key}", answer=AsyncMock(), edit_message_text=AsyncMock()
+        )
+        await self.controller.callback(self.update, self.context)
+        self.assertEqual(self.store.get(key, 42, 10)["status"], "failed")
+        self.assertIn(
+            "не прошёл проверку", self.update.callback_query.edit_message_text.call_args.args[0]
+        )
+        self.execute.assert_not_called()

@@ -64,6 +64,8 @@ class PendingStore:
             return row, bool(cursor.rowcount)
 
     def pending(self, key, transcript, operations):
+        if any(operation.currency != "THB" for operation in operations):
+            raise ValueError("Only THB operations can be stored for confirmation")
         with self.connect() as db:
             db.execute(
                 "UPDATE batches SET status='pending', transcript=?, operations=?, expires=? WHERE id=? AND status='analyzing'",

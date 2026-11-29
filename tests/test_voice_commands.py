@@ -72,7 +72,10 @@ class CommandSchemaTests(unittest.TestCase):
         for action in READ_ACTIONS | NAVIGATION_ACTIONS | WRITE_ACTIONS:
             category = "fuel" if action in ("expense_add", "expense_sub") else None
             amount = 100 if action in WRITE_ACTIONS else None
-            for currency in ("USD", "RUB", "", False, 0, [], {}):
+            currencies = ("SGD", "CNY", "", False, 0, [], {})
+            if action not in WRITE_ACTIONS:
+                currencies += ("USD", "RUB", "EUR", "MYR")
+            for currency in currencies:
                 with (
                     self.subTest(action=action, currency=currency),
                     self.assertRaisesRegex(ValidationError, "Unsupported currency"),
@@ -123,6 +126,16 @@ class CommandSchemaTests(unittest.TestCase):
         operations, _ = parse_result(payload(command("max_show")), VoiceSettings())
         with self.assertRaises(ValueError):
             execute_operation(operations[0])
+
+    def test_transaction_executor_refuses_unconverted_foreign_amount(self):
+        operations, _ = parse_result(
+            payload(command("expense_add", amount=10, currency="USD", category_id="fuel")),
+            VoiceSettings(),
+        )
+        with patch("google_api.add_expense_matrix") as write:
+            with self.assertRaisesRegex(ValueError, "Only THB"):
+                execute_operation(operations[0])
+            write.assert_not_called()
 
 
 class MenuRoutingTests(unittest.IsolatedAsyncioTestCase):
