@@ -222,13 +222,31 @@ class HttpBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((row["cost_kind"], row["calls"], row["unknown_calls"]), ("unknown", 2, 2))
         self.assertEqual(row["total_tokens"], 0)
 
-    async def test_transcribe_and_failed_parse_record_nothing(self):
+    async def test_transcribe_and_rejected_requests_record_nothing(self):
         self.runner.return_value = {"ok": True, "transcript": "text", "usage": USAGE}
         response = await self.post(AUDIO)
         self.assertEqual(response.json(), {"ok": True, "transcript": "text"})
-        self.runner.side_effect = RuntimeError("provider failed")
-        self.assertEqual((await self.post(PAYLOAD)).status_code, 502)
+        self.runner.side_effect = RuntimeError("stt failed")
+        self.assertEqual((await self.post(AUDIO)).status_code, 502)
+        self.assertEqual((await self.post(PAYLOAD | {"mode": "shell"})).status_code, 400)
         self.assertEqual(usage_rows(self.usage_db), [])
+
+    async def test_failed_parse_counts_unknown_call(self):
+        self.runner.side_effect = RuntimeError("provider failed")
+        response = await self.post(PAYLOAD)
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(response.json(), {"ok": False, "error": "bridge_failed"})
+        [row] = usage_rows(self.usage_db)
+        self.assertEqual(
+            (row["model"], row["cost_kind"], row["calls"], row["unknown_calls"]),
+            (MODEL, "unknown", 1, 1),
+        )
+
+    async def test_broken_usage_database_keeps_failed_parse_response(self):
+        self.usage_db.mkdir()
+        self.runner.side_effect = RuntimeError("provider failed")
+        response = await self.post(PAYLOAD)
+        self.assertEqual(response.json(), {"ok": False, "error": "bridge_failed"})
 
     async def test_broken_usage_database_does_not_break_voice_command(self):
         self.usage_db.mkdir()

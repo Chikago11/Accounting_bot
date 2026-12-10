@@ -203,18 +203,25 @@ def create_app(key, model, runner=run_worker, usage_db=USAGE_DB):
                 validate_request(payload, model)
             except (ValueError, TypeError, asyncio.TimeoutError):
                 return web.json_response({"ok": False, "error": "invalid_request"}, status=400)
-            try:
-                result = dict(await runner(payload))
-            except Exception:
-                # Never log provider errors, transcripts, request bodies or credentials.
-                return web.json_response({"ok": False, "error": "bridge_failed"}, status=502)
-            usage = result.pop("usage", None)
-            if payload["mode"] == "parse":
+
+            async def account(used_model, usage):
+                if payload["mode"] != "parse":
+                    return
                 try:
-                    await asyncio.to_thread(record_usage, usage_db, result.get("model"), usage)
+                    await asyncio.to_thread(record_usage, usage_db, used_model, usage)
                 except Exception:
                     # Accounting must never block a voice command.
                     print("Accounting voice usage was not recorded", flush=True)
+
+            try:
+                result = dict(await runner(payload))
+            except Exception:
+                # A failed parse may still have spent tokens: count it as unknown.
+                await account(model, None)
+                # Never log provider errors, transcripts, request bodies or credentials.
+                return web.json_response({"ok": False, "error": "bridge_failed"}, status=502)
+            usage = result.pop("usage", None)
+            await account(result.get("model"), usage)
             return web.json_response(result)
 
     app = web.Application(middlewares=[authenticate], client_max_size=MAX_BODY)
