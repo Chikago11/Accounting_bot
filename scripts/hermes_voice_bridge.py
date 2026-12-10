@@ -74,9 +74,28 @@ def parse(request):
             raise ValueError("parser_failed")
         if request.get("model") and agent.model != model:
             raise RuntimeError("parser_model_mismatch")
-        return {"ok": True, "result": text, "model": agent.model}
+        return {"ok": True, "result": text, "model": agent.model, "usage": session_usage(agent)}
     finally:
         agent.close()
+
+
+def session_usage(agent):
+    """Token counters of this one-shot session; None if Hermes did not report them."""
+    try:
+        usage = {
+            "input_tokens": int(agent.session_input_tokens),
+            "output_tokens": int(agent.session_output_tokens),
+            "cache_read_tokens": int(agent.session_cache_read_tokens),
+            "reasoning_tokens": int(agent.session_reasoning_tokens),
+            "total_tokens": int(agent.session_total_tokens),
+            "cost_status": str(agent.session_cost_status),
+        }
+    except (AttributeError, TypeError, ValueError):
+        return None
+    # A real model call never costs zero tokens: zero means usage was not reported.
+    if usage["total_tokens"] <= 0 or min(v for k, v in usage.items() if k != "cost_status") < 0:
+        return None
+    return usage
 
 
 def worker(request, temp):
@@ -128,7 +147,11 @@ def main():
             process.wait()
         if process.returncode or len(stdout) > 30000:
             raise ValueError("worker_failed")
-        sys.stdout.buffer.write(stdout)
+        # The legacy stdin transport keeps the bot contract: usage stays internal.
+        result = json.loads(stdout)
+        if isinstance(result, dict):
+            result.pop("usage", None)
+        print(json.dumps(result, ensure_ascii=False), flush=True)
 
 
 if __name__ == "__main__":

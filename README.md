@@ -180,6 +180,17 @@ HTTP-сервер запускает существующий `scripts/hermes_vo
 бота задаётся через `HERMES_MODEL`; на этом сервере используется `gpt-5.6-luna`.
 Для HTTP модель должна совпадать с `HERMES_MODEL` службы моста. Адаптер проверяет выбранную модель;
 её несовпадение считается ошибкой разбора. Общая настройка модели Hermes не меняется.
+HTTP-мост ведёт суточный учёт LLM-токенов разбора команд в
+`/opt/data/accounting-voice/usage.db` (таблица `daily_usage`, дата по `Asia/Bangkok`):
+число вызовов и токены из счётчиков сессии Hermes, без текста команд. Вызов без
+данных о токенах учитывается в строке `cost_kind=unknown`. Расшифровка речи (локальный
+GigaAM) не учитывается. Боту поле `usage` не передаётся, его JSON-контракт не меняется.
+Посмотреть (в контейнере Hermes нет CLI `sqlite3`):
+
+```bash
+docker exec --user hermes hermes-agent-owxa-hermes-agent-1 /opt/hermes/.venv/bin/python -c \
+  "import sqlite3; [print(r) for r in sqlite3.connect('/opt/data/accounting-voice/usage.db').execute('SELECT * FROM daily_usage ORDER BY date')]"
+```
 Отдельное «назад» (также «вернись назад», «верни назад») обрабатывается кодом по
 состоянию диалога: от ввода суммы расхода — к выбору категории, затем в главное
 меню; из ввода суммы бюджета — в его меню, затем в список бюджетов.

@@ -1,8 +1,12 @@
 import asyncio
 from dataclasses import replace
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -10,7 +14,14 @@ from unittest.mock import AsyncMock, patch
 from aiohttp.test_utils import TestServer
 import httpx
 
-from scripts.hermes_voice_server import MAX_BODY, create_app, run_worker, stop_server
+from scripts.hermes_voice_bridge import session_usage
+from scripts.hermes_voice_server import (
+    MAX_BODY,
+    create_app,
+    record_usage,
+    run_worker,
+    stop_server,
+)
 from voice.providers import HermesBridge, ProviderError
 from voice.settings import VoiceSettings
 
@@ -18,6 +29,25 @@ KEY = "synthetic-test-key-" * 3
 MODEL = "gpt-5.6-luna"
 PAYLOAD = {"mode": "parse", "instruction": "parse", "context": {}, "timeout": 5, "model": MODEL}
 RESULT = {"ok": True, "result": "synthetic result", "model": MODEL}
+USAGE = {
+    "input_tokens": 500,
+    "output_tokens": 50,
+    "cache_read_tokens": 100,
+    "reasoning_tokens": 20,
+    "total_tokens": 550,
+    "cost_status": "included",
+}
+AUDIO = {"mode": "transcribe", "audio": "YQ==", "max_duration": 1, "timeout": 5}
+
+
+def usage_rows(db):
+    if not db.exists():
+        return []
+    with sqlite3.connect(db) as connection:
+        connection.row_factory = sqlite3.Row
+        rows = [dict(row) for row in connection.execute("SELECT * FROM daily_usage")]
+    connection.close()
+    return rows
 
 
 class HttpSettingsTests(unittest.TestCase):
@@ -67,7 +97,8 @@ class HttpBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.key_file = Path(self.temp.name) / "key"
         self.key_file.write_text(KEY)
         self.runner = AsyncMock(return_value=RESULT)
-        self.server = TestServer(create_app(KEY, MODEL, self.runner))
+        self.usage_db = Path(self.temp.name) / "usage.db"
+        self.server = TestServer(create_app(KEY, MODEL, self.runner, self.usage_db))
         await self.server.start_server()
         self.addAsyncCleanup(self.server.close)
         self.url = str(self.server.make_url("/voice"))
@@ -89,7 +120,7 @@ class HttpBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.runner.assert_not_awaited()
 
     async def test_both_modes_and_rejection_of_arbitrary_commands(self):
-        audio = {"mode": "transcribe", "audio": "YQ==", "max_duration": 1, "timeout": 5}
+        audio = AUDIO
         self.assertEqual((await self.post(audio)).status_code, 200)
         self.runner.reset_mock()
         for payload in (
@@ -161,6 +192,99 @@ class HttpBridgeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await task
         await asyncio.wait_for(cancelled.wait(), 2)
+
+    async def test_parse_usage_is_summed_per_day_and_hidden_from_bot(self):
+        self.runner.return_value = RESULT | {"usage": USAGE}
+        self.assertEqual(await self.bridge.call(PAYLOAD), RESULT)
+        response = await self.post(PAYLOAD)
+        self.assertEqual(response.json(), RESULT)
+        [row] = usage_rows(self.usage_db)
+        self.assertEqual(
+            {k: row[k] for k in ("stage", "model", "cost_kind", "calls", "unknown_calls")},
+            {
+                "stage": "parse",
+                "model": MODEL,
+                "cost_kind": "subscription",
+                "calls": 2,
+                "unknown_calls": 0,
+            },
+        )
+        for field in ("input_tokens", "output_tokens", "cache_read_tokens", "total_tokens"):
+            self.assertEqual(row[field], 2 * USAGE[field])
+        self.assertEqual(row["reasoning_tokens"], 40)
+        self.assertEqual(row["cost_usd"], 0)
+
+    async def test_parse_without_usage_counts_unknown_call(self):
+        for result in (RESULT | {"usage": None}, RESULT):
+            self.runner.return_value = result
+            self.assertEqual(await self.bridge.call(PAYLOAD), RESULT)
+        [row] = usage_rows(self.usage_db)
+        self.assertEqual((row["cost_kind"], row["calls"], row["unknown_calls"]), ("unknown", 2, 2))
+        self.assertEqual(row["total_tokens"], 0)
+
+    async def test_transcribe_and_failed_parse_record_nothing(self):
+        self.runner.return_value = {"ok": True, "transcript": "text", "usage": USAGE}
+        response = await self.post(AUDIO)
+        self.assertEqual(response.json(), {"ok": True, "transcript": "text"})
+        self.runner.side_effect = RuntimeError("provider failed")
+        self.assertEqual((await self.post(PAYLOAD)).status_code, 502)
+        self.assertEqual(usage_rows(self.usage_db), [])
+
+    async def test_broken_usage_database_does_not_break_voice_command(self):
+        self.usage_db.mkdir()
+        self.runner.return_value = RESULT | {"usage": USAGE}
+        self.assertEqual(await self.bridge.call(PAYLOAD), RESULT)
+
+
+class UsageAccountingTests(unittest.TestCase):
+    def test_day_boundary_follows_bangkok_time(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = Path(directory) / "usage.db"
+            # 16:59 UTC is still Dec 10 in Bangkok, 17:00 UTC is already Dec 11.
+            record_usage(db, MODEL, USAGE, datetime(2026, 12, 10, 16, 59, tzinfo=timezone.utc))
+            record_usage(db, MODEL, USAGE, datetime(2026, 12, 10, 17, 0, tzinfo=timezone.utc))
+            rows = sorted(usage_rows(db), key=lambda row: row["date"])
+            self.assertEqual([row["date"] for row in rows], ["2026-12-10", "2026-12-11"])
+            self.assertEqual(rows[1]["updated_at"], "2026-12-11T00:00:00+07:00")
+
+    def test_worker_reads_hermes_session_counters(self):
+        class Agent:
+            session_input_tokens = 500
+            session_output_tokens = 50
+            session_cache_read_tokens = 100
+            session_reasoning_tokens = 20
+            session_total_tokens = 550
+            session_cost_status = "included"
+
+        self.assertEqual(session_usage(Agent()), USAGE)
+        Agent.session_total_tokens = 0
+        self.assertIsNone(session_usage(Agent()))
+        del Agent.session_cost_status
+        self.assertIsNone(session_usage(Agent()))
+
+
+class LegacyBridgeContractTests(unittest.TestCase):
+    def test_legacy_supervisor_strips_usage(self):
+        bridge = Path(__file__).parents[1] / "scripts" / "hermes_voice_bridge.py"
+        with tempfile.TemporaryDirectory() as directory:
+            fake = Path(directory) / "bridge.py"
+            fake.write_text(
+                bridge.read_text().replace(
+                    "def worker(request, temp):",
+                    "def worker(request, temp):\n"
+                    f"    print(json.dumps({{**{RESULT!r}, 'usage': {USAGE!r}}}))\n"
+                    "    return\n"
+                    "\n\ndef unused(request, temp):",
+                )
+            )
+            output = subprocess.run(
+                [sys.executable, str(fake)],
+                input=json.dumps(PAYLOAD).encode(),
+                capture_output=True,
+                check=True,
+                timeout=20,
+            ).stdout
+        self.assertEqual(json.loads(output), RESULT)
 
 
 class WorkerCleanupTests(unittest.IsolatedAsyncioTestCase):

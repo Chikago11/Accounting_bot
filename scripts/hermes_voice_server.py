@@ -5,21 +5,51 @@ Telegram credentials or financial writes are exposed by this server.
 """
 
 import asyncio
+from datetime import datetime
 import fcntl
 import hmac
 import json
 import os
 from pathlib import Path
 import signal
+import sqlite3
 import sys
 import tempfile
 import time
+from zoneinfo import ZoneInfo
 
 from aiohttp import web
 
 WORKER = Path(__file__).with_name("accounting_voice_bridge.py")
 MAX_BODY = 14_000_000
 PID_FILE = Path("/opt/data/accounting-voice/server.pid")
+USAGE_DB = Path("/opt/data/accounting-voice/usage.db")
+USAGE_TZ = ZoneInfo("Asia/Bangkok")
+TOKEN_FIELDS = (
+    "input_tokens",
+    "output_tokens",
+    "cache_read_tokens",
+    "reasoning_tokens",
+    "total_tokens",
+)
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS daily_usage (
+    date TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    model TEXT NOT NULL,
+    cost_kind TEXT NOT NULL,
+    calls INTEGER NOT NULL,
+    input_tokens INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL,
+    cache_read_tokens INTEGER NOT NULL,
+    reasoning_tokens INTEGER NOT NULL,
+    total_tokens INTEGER NOT NULL,
+    unknown_calls INTEGER NOT NULL,
+    cost_usd REAL NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (date, stage, model, cost_kind)
+)
+"""
 
 
 def stop_server():
@@ -77,6 +107,45 @@ def validate_request(payload, model):
         raise ValueError("invalid_mode")
 
 
+def record_usage(db, model, usage, now=None):
+    """Add one parse call to its Bangkok-day row; token totals only, never text."""
+    now = (now or datetime.now(USAGE_TZ)).astimezone(USAGE_TZ)
+    valid = isinstance(usage, dict) and all(
+        type(usage.get(field)) is int and usage[field] >= 0 for field in TOKEN_FIELDS
+    )
+    tokens = [usage[field] if valid else 0 for field in TOKEN_FIELDS]
+    row = (
+        now.date().isoformat(),
+        "parse",
+        model if isinstance(model, str) and model else "unknown",
+        "subscription" if valid else "unknown",
+        1,
+        *tokens,
+        0 if valid else 1,
+        0.0,
+        now.isoformat(timespec="seconds"),
+    )
+    with sqlite3.connect(db, timeout=5) as connection:
+        connection.execute(SCHEMA)
+        connection.execute(
+            """
+            INSERT INTO daily_usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (date, stage, model, cost_kind) DO UPDATE SET
+                calls = calls + excluded.calls,
+                input_tokens = input_tokens + excluded.input_tokens,
+                output_tokens = output_tokens + excluded.output_tokens,
+                cache_read_tokens = cache_read_tokens + excluded.cache_read_tokens,
+                reasoning_tokens = reasoning_tokens + excluded.reasoning_tokens,
+                total_tokens = total_tokens + excluded.total_tokens,
+                unknown_calls = unknown_calls + excluded.unknown_calls,
+                cost_usd = cost_usd + excluded.cost_usd,
+                updated_at = excluded.updated_at
+            """,
+            row,
+        )
+    connection.close()
+
+
 async def run_worker(payload, worker=WORKER):
     # A process per request preserves the existing isolation and cleanup behavior.
     with tempfile.TemporaryDirectory(prefix="accounting-voice-") as temp:
@@ -109,7 +178,7 @@ async def run_worker(payload, worker=WORKER):
             await process.wait()
 
 
-def create_app(key, model, runner=run_worker):
+def create_app(key, model, runner=run_worker, usage_db=USAGE_DB):
     if len(key) < 32 or not model:
         raise ValueError("Bridge key and model are required")
     lock = asyncio.Lock()
@@ -135,10 +204,18 @@ def create_app(key, model, runner=run_worker):
             except (ValueError, TypeError, asyncio.TimeoutError):
                 return web.json_response({"ok": False, "error": "invalid_request"}, status=400)
             try:
-                return web.json_response(await runner(payload))
+                result = dict(await runner(payload))
             except Exception:
                 # Never log provider errors, transcripts, request bodies or credentials.
                 return web.json_response({"ok": False, "error": "bridge_failed"}, status=502)
+            usage = result.pop("usage", None)
+            if payload["mode"] == "parse":
+                try:
+                    await asyncio.to_thread(record_usage, usage_db, result.get("model"), usage)
+                except Exception:
+                    # Accounting must never block a voice command.
+                    print("Accounting voice usage was not recorded", flush=True)
+            return web.json_response(result)
 
     app = web.Application(middlewares=[authenticate], client_max_size=MAX_BODY)
     app.router.add_get("/health", health)
